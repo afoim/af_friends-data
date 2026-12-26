@@ -53,19 +53,37 @@ async function content(github, repo, file, ref) {
   if (Array.isArray(data) || data.type !== 'file' || data.size > 32768) throw Error('只接受小于 32KB 的 JSON 文件。');
   return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
 }
+async function listAllOpenPullNumbers(github, repo) {
+  const seen = new Set();
+  const numbers = [];
+  for (let page = 1; page <= 50; page++) {
+    const { data } = await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100, page });
+    if (!Array.isArray(data) || data.length === 0) break;
+    for (const pr of data) {
+      if (Number.isSafeInteger(pr?.number) && !seen.has(pr.number)) {
+        seen.add(pr.number);
+        numbers.push(pr.number);
+      }
+    }
+    if (data.length < 100) break;
+  }
+  return numbers;
+}
 async function checkRequests({ github, context }, io = {}) {
   const repo = context.repo;
   const specified = Number(context.payload.pull_request?.number || context.payload.issue?.number || context.payload.inputs?.pr || 0);
-  const numbers = specified ? [specified] : (await github.rest.pulls.list({ ...repo, state: 'open', per_page: 100 })).data.map(pr => pr.number);
+  const numbers = specified ? [specified] : await listAllOpenPullNumbers(github, repo);
   const results = [];
-  for (const number of numbers.slice(0, 100)) {
-    const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: number });
-    if (pr.state !== 'open' || pr.draft) continue;
-    if (context.eventName === 'issue_comment' && context.payload.comment.user.login !== pr.user.login && !['OWNER', 'MEMBER', 'COLLABORATOR'].includes(context.payload.comment.author_association)) continue;
-    // The apply job merges with the checks token; a fork head cannot be reached from upstream main, so refuse it before any merge attempt.
-    const result = { number, head: pr.head.sha, passed: false, message: '' };
-    if (pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) { result.message = '这个提交来自仓库副本，无法在原始仓库自动合并。请在你的副本同步最新 main 后再提交到原始仓库，或直接联系我们处理。'; results.push(result); continue; }
+  for (const number of numbers) {
+    let prHead = null;
     try {
+      const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: number });
+      if (pr.state !== 'open' || pr.draft) continue;
+      if (context.eventName === 'issue_comment' && context.payload.comment.user.login !== pr.user.login && !['OWNER', 'MEMBER', 'COLLABORATOR'].includes(context.payload.comment.author_association)) continue;
+      prHead = pr.head?.sha || null;
+      // The apply job merges with the checks token; a fork head cannot be reached from upstream main, so refuse it before any merge attempt.
+      const result = { number, head: prHead, passed: false, message: '' };
+      if (pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) { result.message = '这个提交来自仓库副本，无法在原始仓库自动合并。请在你的副本同步最新 main 后再提交到原始仓库，或直接联系我们处理。'; results.push(result); continue; }
       const { data: files } = await github.rest.pulls.listFiles({ ...repo, pull_number: number, per_page: 2 });
       if (files.length !== 1 || pr.changed_files !== 1) throw Error('每个 PR 请只修改一份友链/赞助 JSON。');
       const file = files[0];
@@ -74,8 +92,16 @@ async function checkRequests({ github, context }, io = {}) {
       const config = await content(github, repo, 'config/site.json', context.payload.repository.default_branch);
       await validateChange({ number, file, current, previous, siteBase: config.url }, io);
       result.passed = true; result.message = '验证通过，正在自动合并。';
-    } catch (error) { result.message = String(error.message || '检查失败，请稍后再试。').slice(0, 1500); }
-    results.push(result);
+      results.push(result);
+    } catch (error) {
+      results.push({
+        number,
+        head: prHead,
+        passed: false,
+        error: true,
+        message: String(error?.message || '检查失败，请稍后再试。').slice(0, 1500),
+      });
+    }
   }
   return results;
 }
@@ -90,18 +116,31 @@ async function listAllComments(github, repo, issueNumber) {
   return all;
 }
 async function applyResults({ github, context }, results) {
+  const errors = [];
   for (const result of results) {
     const { number, head, passed, message } = result;
+    if (result?.error && (!Number.isSafeInteger(number) || !/^[a-f0-9]{40}$/.test(String(head || '')))) {
+      errors.push({ number, message: String(message || '检查失败') });
+      continue;
+    }
     if (!Number.isSafeInteger(number) || !/^[a-f0-9]{40}$/.test(head) || typeof passed !== 'boolean') throw Error('Invalid check result');
-    const args = { ...context.repo, pull_number: number };
-    const { data: pr } = await github.rest.pulls.get(args);
-    if (pr.state !== 'open' || pr.head.sha !== head) continue;
-    const body = `${MARKER}\n${message}`;
-    const comments = await listAllComments(github, context.repo, number);
-    const prior = comments.find(c => c.user?.type === 'Bot' && c.body?.startsWith(MARKER));
-    if (prior) { if (prior.body !== body) await github.rest.issues.updateComment({ ...context.repo, comment_id: prior.id, body }); }
-    else await github.rest.issues.createComment({ ...context.repo, issue_number: number, body });
-    if (passed) await github.rest.pulls.merge({ ...args, sha: head, merge_method: 'squash' });
+    try {
+      const args = { ...context.repo, pull_number: number };
+      const { data: pr } = await github.rest.pulls.get(args);
+      if (pr.state !== 'open' || pr.head.sha !== head) continue;
+      const body = `${MARKER}\n${message}`;
+      const comments = await listAllComments(github, context.repo, number);
+      const prior = comments.find(c => c.user?.type === 'Bot' && c.body?.startsWith(MARKER));
+      if (prior) { if (prior.body !== body) await github.rest.issues.updateComment({ ...context.repo, comment_id: prior.id, body }); }
+      else await github.rest.issues.createComment({ ...context.repo, issue_number: number, body });
+      if (passed) await github.rest.pulls.merge({ ...args, sha: head, merge_method: 'squash' });
+    } catch (error) {
+      errors.push({ number, message: String(error?.message || '处理 PR 失败') });
+    }
   }
+  if (errors.length > 0 && typeof console?.error === 'function') {
+    console.error(`[auto-pr] ${errors.length} PR(s) failed during apply:`, errors.map(e => `#${e.number}: ${e.message}`).join('; '));
+  }
+  return { errors };
 }
-module.exports = { ownership, validateChange, checkRequests, applyResults, listAllComments };
+module.exports = { ownership, validateChange, checkRequests, applyResults, listAllComments, listAllOpenPullNumbers };

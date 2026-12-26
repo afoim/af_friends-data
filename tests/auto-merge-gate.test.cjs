@@ -167,3 +167,75 @@ test('check-url.js only propagates SSRF navigation error for mainFrame requests'
   assert.match(src, /req\.isNavigationRequest\(\)\s*&&\s*req\.frame\(\)\s*===\s*page\.mainFrame\(\)/);
   assert.match(src, /return route\.abort\('blockedbyclient'\)/);
 });
+
+test('checkRequests paginates beyond 100 open PRs and isolates per-PR failures', async () => {
+  const page1 = Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }));
+  const page2 = [{ number: 101 }, { number: 102 }];
+  const pagesSeen = [];
+  const github = {
+    rest: {
+      pulls: {
+        list: async ({ page }) => {
+          pagesSeen.push(page);
+          return { data: page === 1 ? page1 : page === 2 ? page2 : [] };
+        },
+        get: async ({ pull_number }) => {
+          if (pull_number === 2) throw new Error('boom-pr-2');
+          return {
+            data: {
+              state: 'open',
+              draft: false,
+              changed_files: 1,
+              head: { sha: 'a'.repeat(40), repo: { full_name: 'someone/fork' } },
+            },
+          };
+        },
+      },
+    },
+  };
+  const results = await checkRequests(
+    { github, context: { repo: { owner: 'o', repo: 'r' }, eventName: 'schedule', payload: {} } },
+    {},
+  );
+  assert.deepEqual(pagesSeen, [1, 2]);
+  assert.equal(results.length, 102);
+  const failed = results.find(r => r.number === 2);
+  assert.equal(failed.passed, false);
+  assert.equal(failed.error, true);
+  assert.match(failed.message, /boom-pr-2/);
+  const last = results.find(r => r.number === 102);
+  assert.ok(last, 'PR #102 must be processed beyond the first 100 open PRs');
+  assert.match(last.message, /副本/);
+});
+
+test('applyResults isolates per-PR failures and skips invalid errored entries without aborting remaining PRs', async () => {
+  const merged = [];
+  const sha = 'a'.repeat(40);
+  const github = {
+    rest: {
+      pulls: {
+        get: async ({ pull_number }) => {
+          if (pull_number === 1) throw new Error('transient-500');
+          return { data: { state: 'open', head: { sha } } };
+        },
+        merge: async (args) => merged.push(args.pull_number),
+      },
+      issues: {
+        listComments: async () => ({ data: [] }),
+        createComment: async () => {},
+        updateComment: async () => {},
+      },
+    },
+  };
+  const out = await applyResults(
+    { github, context: { repo: { owner: 'o', repo: 'r' } } },
+    [
+      { number: 99, head: null, passed: false, error: true, message: 'get failed' },
+      { number: 1, head: sha, passed: true, message: 'ok' },
+      { number: 2, head: sha, passed: true, message: 'ok' },
+    ],
+  );
+  assert.deepEqual(merged, [2]);
+  assert.equal(out.errors.length, 2);
+  assert.deepEqual(out.errors.map(e => e.number), [99, 1]);
+});
