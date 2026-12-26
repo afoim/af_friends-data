@@ -21,6 +21,12 @@ function httpUrl(value) {
   if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw Error('请填写有效的 http/https 网站或头像地址。');
   return u;
 }
+function isBuildValidLegacyAvatar(value) {
+  if (value === null) return true;
+  if (typeof value !== 'string') return false;
+  if (!/^\/(?!\/)[^\s\\?#]*$/.test(value)) return false;
+  return !value.split('/').includes('..');
+}
 async function ownership(host, number, resolveTxt = dns.resolveTxt) {
   const expected = `acofork-verification=${number}`;
   for (const name of [host, `_acofork-verification.${host}`]) {
@@ -44,13 +50,27 @@ async function validateChange({ number, file, current, previous, siteBase }, io 
     return;
   }
   if (!current || typeof current !== 'object' || Array.isArray(current)) throw Error('JSON 必须是一个对象。');
-  const error = H.validateEntry({ kind, data: current, path: file.filename });
+  const preservedLegacyAvatar =
+    file.status === 'modified' &&
+    previous &&
+    typeof previous === 'object' &&
+    !Array.isArray(previous) &&
+    current.avatar === previous.avatar &&
+    isBuildValidLegacyAvatar(current.avatar);
+  const error = H.validateEntry({
+    kind,
+    data: current,
+    path: file.filename,
+    allowLegacyAvatar: preservedLegacyAvatar,
+  });
   if (error) throw Error(error);
   if (JSON.stringify(current.vip ?? null) !== JSON.stringify(previous?.vip ?? null)) throw Error('VIP 字段不能通过自动申请修改。');
-  const avatar = httpUrl(current.avatar);
-  await verifyPublic(avatar.href);
-  const avatarResult = await check(avatar.href);
-  if (!avatarResult.ok) throw Error('头像暂时无法访问，请检查头像地址。');
+  if (!preservedLegacyAvatar) {
+    const avatar = httpUrl(current.avatar);
+    await verifyPublic(avatar.href);
+    const avatarResult = await check(avatar.href);
+    if (!avatarResult.ok) throw Error('头像暂时无法访问，请检查头像地址。');
+  }
   if (ownershipPlan.mode === 'manual_review') throw new ManualReviewError(ownershipPlan.reason);
   if (kind === 'sponsor') return;
   const site = httpUrl(current.url), backlink = httpUrl(current.backlink);

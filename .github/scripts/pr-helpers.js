@@ -258,10 +258,10 @@ function evaluateChangeOwnership({ kind, status, previous }) {
   return { mode: 'dns', url: previous?.url };
 }
 
-function validateEntry({ kind, data, path }) {
+function validateEntry({ kind, data, path, allowLegacyAvatar = false }) {
   const entryErrors = [];
   if (!isNonEmptyString(data.name)) entryErrors.push('name 必填');
-  if (!isNonEmptyString(data.avatar)) entryErrors.push('avatar 必填');
+  if (!(allowLegacyAvatar && data.avatar === null) && !isNonEmptyString(data.avatar)) entryErrors.push('avatar 必填');
   if (kind === 'friend') {
     if (!isNonEmptyString(data.url)) entryErrors.push('url 必填');
   }

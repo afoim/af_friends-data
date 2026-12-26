@@ -332,8 +332,8 @@ test('P2-12: sponsor without url enters manual review instead of failing URL par
       }, {}),
       (err) => err.needsReview === true && /人工审核/.test(err.message),
     );
-    // Modify PR -> ManualReviewError after validating schema & avatar
-    const updated = { ...entry.data, avatar: 'https://cdn.example/avatar.png' };
+    // Modify PR (amount-only, preserving the real original avatar) -> ManualReviewError
+    const updated = { ...entry.data, amount: '123 ￥' };
     await assert.rejects(
       () => validateChange({
         number: 202,
@@ -346,6 +346,77 @@ test('P2-12: sponsor without url enters manual review instead of failing URL par
         check: async () => ({ ok: true }),
       }),
       (err) => err.needsReview === true && /人工审核/.test(err.message),
+      `expected manual review for amount-only edit on ${entry.filename}`,
+    );
+  }
+
+  // Real legacy fixtures (avatar: null and relative /sponsors/img/*.webp): verify non-bypass boundaries
+  const anon = JSON.parse(fs.readFileSync(path.join(sponsorDir, '匿名用户.json'), 'utf8'));
+  const mjt = JSON.parse(fs.readFileSync(path.join(sponsorDir, '明镜台.json'), 'utf8'));
+  assert.equal(anon.avatar, null);
+  assert.equal(mjt.avatar, '/sponsors/img/mjt.webp');
+
+  // VIP escalation on legacy-avatar sponsors is still hard-rejected (not manual review)
+  for (const [filename, rec] of [['data/sponsors/匿名用户.json', anon], ['data/sponsors/明镜台.json', mjt]]) {
+    await assert.rejects(
+      () => validateChange({
+        number: 210,
+        file: { filename, status: 'modified' },
+        previous: rec,
+        current: { ...rec, vip: true },
+        siteBase: 'https://2x.nz/',
+      }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+      (err) => !err.needsReview && /VIP/.test(err.message),
+    );
+  }
+
+  // Blank amount on legacy-avatar sponsor still hard-fails schema validation
+  await assert.rejects(
+    () => validateChange({
+      number: 211,
+      file: { filename: 'data/sponsors/明镜台.json', status: 'modified' },
+      previous: mjt,
+      current: { ...mjt, amount: '' },
+      siteBase: 'https://2x.nz/',
+    }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+    (err) => !err.needsReview && /amount/.test(err.message),
+  );
+
+  // Changing avatar to a different relative path, protocol-relative URL, or null still hard-fails
+  for (const badAvatar of ['/sponsors/img/other.webp', '//evil.example/a.png', null]) {
+    await assert.rejects(
+      () => validateChange({
+        number: 212,
+        file: { filename: 'data/sponsors/明镜台.json', status: 'modified' },
+        previous: mjt,
+        current: { ...mjt, avatar: badAvatar },
+        siteBase: 'https://2x.nz/',
+      }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+      (err) => !err.needsReview,
+    );
+  }
+  await assert.rejects(
+    () => validateChange({
+      number: 213,
+      file: { filename: 'data/sponsors/匿名用户.json', status: 'modified' },
+      previous: anon,
+      current: { ...anon, avatar: '/sponsors/img/new.webp' },
+      siteBase: 'https://2x.nz/',
+    }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+    (err) => !err.needsReview,
+  );
+
+  // Adding a brand-new sponsor with null or relative avatar still hard-fails
+  for (const legacyAvatar of [null, '/sponsors/img/mjt.webp']) {
+    await assert.rejects(
+      () => validateChange({
+        number: 214,
+        file: { filename: 'data/sponsors/new-sponsor.json', status: 'added' },
+        previous: null,
+        current: { name: 'New', avatar: legacyAvatar, date: '2026-01-01', amount: '10 ￥' },
+        siteBase: 'https://2x.nz/',
+      }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+      (err) => !err.needsReview,
     );
   }
 
