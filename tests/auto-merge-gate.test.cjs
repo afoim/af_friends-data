@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { ownership, validateChange, applyResults, checkRequests, listAllComments } = require('../.github/scripts/auto-pr.js');
+const { ownership, validateChange, applyResults, formatApplyErrors, checkRequests, listAllComments } = require('../.github/scripts/auto-pr.js');
 const { isBlockedIp, assertPublicUrl } = require('../.github/scripts/check-url.js');
 
 const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -238,4 +238,18 @@ test('applyResults isolates per-PR failures and skips invalid errored entries wi
   assert.deepEqual(merged, [2]);
   assert.equal(out.errors.length, 2);
   assert.deepEqual(out.errors.map(e => e.number), [99, 1]);
+  assert.match(formatApplyErrors(out.errors), /#99: get failed/);
+  assert.match(formatApplyErrors(out.errors), /#1: transient-500/);
+});
+
+test('auto-pr.yml passes check results via artifact file and fails apply job when errors occur', () => {
+  const source = fs.readFileSync('.github/workflows/auto-pr.yml', 'utf8');
+  assert.doesNotMatch(source, /CHECK_RESULTS/);
+  assert.doesNotMatch(source, /setOutput\(\s*'results'/);
+  assert.doesNotMatch(source, /needs\.check\.outputs\.results/);
+  assert.match(source, /actions\/upload-artifact@v4/);
+  assert.match(source, /actions\/download-artifact@v4/);
+  assert.match(source, /check-results\.json/);
+  assert.match(source, /core\.setFailed\(/);
+  assert.match(source, /formatApplyErrors\(errors\)/);
 });

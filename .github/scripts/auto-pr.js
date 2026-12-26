@@ -115,6 +115,9 @@ async function listAllComments(github, repo, issueNumber) {
   }
   return all;
 }
+function formatApplyErrors(errors) {
+  return errors.map(e => `#${e.number}: ${e.message}`).join('; ');
+}
 async function applyResults({ github, context }, results) {
   const errors = [];
   for (const result of results) {
@@ -139,8 +142,8 @@ async function applyResults({ github, context }, results) {
     }
   }
   if (errors.length > 0 && typeof console?.error === 'function') {
-    console.error(`[auto-pr] ${errors.length} PR(s) failed during apply:`, errors.map(e => `#${e.number}: ${e.message}`).join('; '));
+    console.error(`[auto-pr] ${errors.length} PR(s) failed during apply:`, formatApplyErrors(errors));
   }
   return { errors };
 }
-module.exports = { ownership, validateChange, checkRequests, applyResults, listAllComments, listAllOpenPullNumbers };
+module.exports = { ownership, validateChange, checkRequests, applyResults, formatApplyErrors, listAllComments, listAllOpenPullNumbers };

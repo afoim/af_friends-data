@@ -24,8 +24,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    outputs:
-      results: ${{ steps.check.outputs.results }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,8 +38,18 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
             const { checkRequests } = require('./.github/scripts/auto-pr.js');
-            core.setOutput('results', JSON.stringify(await checkRequests({github, context})));
+            const results = await checkRequests({github, context});
+            const outFile = path.join(process.env.RUNNER_TEMP, 'check-results.json');
+            fs.writeFileSync(outFile, JSON.stringify(results), 'utf8');
+      - uses: actions/upload-artifact@v4
+        with:
+          name: auto-pr-check-results
+          path: ${{ runner.temp }}/check-results.json
+          retention-days: 1
+          if-no-files-found: error
   apply:
     needs: check
     runs-on: ubuntu-latest
@@ -54,10 +62,19 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: auto-pr-check-results
+          path: ${{ runner.temp }}/auto-pr-check-results
       - uses: actions/github-script@v9
-        env:
-          CHECK_RESULTS: ${{ needs.check.outputs.results }}
         with:
           script: |
-            const { applyResults } = require('./.github/scripts/auto-pr.js');
-            await applyResults({github, context}, JSON.parse(process.env.CHECK_RESULTS));
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { applyResults, formatApplyErrors } = require('./.github/scripts/auto-pr.js');
+            const resultsPath = path.join(process.env.RUNNER_TEMP, 'auto-pr-check-results', 'check-results.json');
+            const results = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+            const { errors } = await applyResults({github, context}, results);
+            if (errors.length > 0) {
+              core.setFailed(`auto-pr apply failed for ${errors.length} PR(s): ${formatApplyErrors(errors)}`);
+            }
