@@ -11,7 +11,6 @@
 
 const dns = require('node:dns').promises;
 const net = require('node:net');
-const { chromium } = require('@playwright/test');
 
 // ── Configuration ──────────────────────────────────────────────
 const MAX_RETRIES = 2;
@@ -161,6 +160,7 @@ async function checkUrl(url) {
     return;
   }
 
+  const { chromium } = await import('@playwright/test');
   let lastError;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -197,12 +197,13 @@ async function checkUrl(url) {
       // Guard every outbound HTTP(S) request and redirect against SSRF.
       let ssrfBlockedError = null;
       await page.route('**/*', async (route) => {
-        const reqUrl = route.request().url();
+        const req = route.request();
+        const reqUrl = req.url();
         if (/^https?:/i.test(reqUrl)) {
           try {
             await assertPublicUrl(reqUrl);
           } catch (err) {
-            if (route.request().isNavigationRequest() && !ssrfBlockedError) {
+            if (req.isNavigationRequest() && req.frame() === page.mainFrame() && !ssrfBlockedError) {
               ssrfBlockedError = err;
             }
             return route.abort('blockedbyclient');

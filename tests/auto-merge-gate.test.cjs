@@ -133,3 +133,37 @@ test('build.js resolveAvatar rejects protocol-relative URLs', () => {
   const src = fs.readFileSync('scripts/build.js', 'utf8');
   assert.match(src, /avatar\.startsWith\('\/\/'\)/);
 });
+
+test('auto-pr.js loads cleanly without @playwright/test installed', () => {
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  const autoPrPath = require.resolve('../.github/scripts/auto-pr.js');
+  const checkUrlPath = require.resolve('../.github/scripts/check-url.js');
+  const savedAutoPr = require.cache[autoPrPath];
+  const savedCheckUrl = require.cache[checkUrlPath];
+  delete require.cache[autoPrPath];
+  delete require.cache[checkUrlPath];
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === '@playwright/test' || request === 'playwright') {
+      throw new Error(`Cannot find module '${request}'`);
+    }
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    const loaded = require('../.github/scripts/auto-pr.js');
+    assert.equal(typeof loaded.applyResults, 'function');
+    assert.equal(typeof loaded.checkRequests, 'function');
+  } finally {
+    Module._load = origLoad;
+    if (savedAutoPr) require.cache[autoPrPath] = savedAutoPr;
+    else delete require.cache[autoPrPath];
+    if (savedCheckUrl) require.cache[checkUrlPath] = savedCheckUrl;
+    else delete require.cache[checkUrlPath];
+  }
+});
+
+test('check-url.js only propagates SSRF navigation error for mainFrame requests', () => {
+  const src = fs.readFileSync('.github/scripts/check-url.js', 'utf8');
+  assert.match(src, /req\.isNavigationRequest\(\)\s*&&\s*req\.frame\(\)\s*===\s*page\.mainFrame\(\)/);
+  assert.match(src, /return route\.abort\('blockedbyclient'\)/);
+});
