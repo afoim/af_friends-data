@@ -34,11 +34,17 @@ function normalizeDate(dateStr) {
 
 /**
  * Resolve a relative avatar path to an absolute URL.
- * Only transforms strings starting with '/'; leaves null, absolute URLs, etc. untouched.
+ * Only transforms strings starting with '/' (rejecting '//' protocol-relative URLs);
+ * leaves null, absolute URLs, etc. untouched.
  */
 function resolveAvatar(avatar) {
-  if (typeof avatar === 'string' && avatar.startsWith('/')) {
-    return DOMAIN + avatar;
+  if (typeof avatar === 'string') {
+    if (avatar.startsWith('//')) {
+      throw new Error(`Protocol-relative avatar URL is not allowed: ${avatar}`);
+    }
+    if (avatar.startsWith('/')) {
+      return DOMAIN + avatar;
+    }
   }
   return avatar;
 }
