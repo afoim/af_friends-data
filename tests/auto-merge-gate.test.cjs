@@ -253,3 +253,59 @@ test('auto-pr.yml passes check results via artifact file and fails apply job whe
   assert.match(source, /core\.setFailed\(/);
   assert.match(source, /formatApplyErrors\(errors\)/);
 });
+
+test('listFiles HTTP 500 after SHA retrieval is recorded in apply errors instead of passing as validation rejection', async () => {
+  const sha = 'c'.repeat(40);
+  const commented = [];
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: {
+            state: 'open',
+            draft: false,
+            changed_files: 1,
+            head: { sha, repo: { full_name: 'o/r' } },
+            base: { sha: 'd'.repeat(40) },
+          },
+        }),
+        listFiles: async () => {
+          const err = new Error('HttpError: 500 Internal Server Error');
+          err.status = 500;
+          throw err;
+        },
+        merge: async () => { throw Error('must not merge'); },
+      },
+      issues: {
+        listComments: async () => ({ data: [] }),
+        createComment: async (args) => commented.push(args),
+        updateComment: async (args) => commented.push(args),
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'o', repo: 'r' },
+    eventName: 'pull_request_target',
+    payload: { pull_request: { number: 77 }, repository: { default_branch: 'main' } },
+  };
+  const results = await checkRequests({ github, context }, {});
+  assert.equal(results.length, 1);
+  assert.equal(results[0].head, sha);
+  assert.equal(results[0].passed, false);
+  assert.equal(results[0].error, true);
+  assert.match(results[0].message, /500/);
+
+  const out = await applyResults({ github, context }, results);
+  assert.equal(out.errors.length, 1);
+  assert.equal(out.errors[0].number, 77);
+  assert.equal(commented.length, 0, 'API failure must not comment as a normal PR validation rejection');
+
+  // Normal validation rejection (e.g. >1 file changed) stays error-free and comments on the PR.
+  github.rest.pulls.listFiles = async () => ({ data: [{ filename: 'a.json' }, { filename: 'b.json' }] });
+  const valResults = await checkRequests({ github, context }, {});
+  assert.equal(valResults[0].passed, false);
+  assert.equal(valResults[0].error, undefined);
+  const valOut = await applyResults({ github, context }, valResults);
+  assert.equal(valOut.errors.length, 0);
+  assert.equal(commented.length, 1);
+});

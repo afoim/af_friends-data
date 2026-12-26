@@ -3,6 +3,12 @@ const dns = require('node:dns').promises;
 const H = require('./pr-helpers.js');
 const { assertPublicUrl } = require('./check-url.js');
 const MARKER = '<!-- acofork-auto-pr -->';
+class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
 function httpUrl(value) {
   const u = new URL(value);
   if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw Error('请填写有效的 http/https 网站或头像地址。');
@@ -50,8 +56,12 @@ async function validateChange({ number, file, current, previous, siteBase }, io 
 }
 async function content(github, repo, file, ref) {
   const { data } = await github.rest.repos.getContent({ ...repo, path: file, ref });
-  if (Array.isArray(data) || data.type !== 'file' || data.size > 32768) throw Error('只接受小于 32KB 的 JSON 文件。');
-  return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+  if (Array.isArray(data) || data.type !== 'file' || data.size > 32768) throw new ValidationError('只接受小于 32KB 的 JSON 文件。');
+  try {
+    return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+  } catch (err) {
+    throw new ValidationError(String(err?.message || 'JSON 格式无效。'));
+  }
 }
 async function listAllOpenPullNumbers(github, repo) {
   const seen = new Set();
@@ -85,15 +95,34 @@ async function checkRequests({ github, context }, io = {}) {
       const result = { number, head: prHead, passed: false, message: '' };
       if (pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) { result.message = '这个提交来自仓库副本，无法在原始仓库自动合并。请在你的副本同步最新 main 后再提交到原始仓库，或直接联系我们处理。'; results.push(result); continue; }
       const { data: files } = await github.rest.pulls.listFiles({ ...repo, pull_number: number, per_page: 2 });
-      if (files.length !== 1 || pr.changed_files !== 1) throw Error('每个 PR 请只修改一份友链/赞助 JSON。');
+      if (files.length !== 1 || pr.changed_files !== 1) {
+        result.message = '每个 PR 请只修改一份友链/赞助 JSON。';
+        results.push(result);
+        continue;
+      }
       const file = files[0];
       const current = file.status === 'removed' ? null : await content(github, repo, file.filename, pr.head.sha);
       const previous = file.status === 'added' ? null : await content(github, repo, file.filename, pr.base.sha);
       const config = await content(github, repo, 'config/site.json', context.payload.repository.default_branch);
-      await validateChange({ number, file, current, previous, siteBase: config.url }, io);
+      try {
+        await validateChange({ number, file, current, previous, siteBase: config.url }, io);
+      } catch (validationError) {
+        result.message = String(validationError?.message || '验证未通过。').slice(0, 1500);
+        results.push(result);
+        continue;
+      }
       result.passed = true; result.message = '验证通过，正在自动合并。';
       results.push(result);
     } catch (error) {
+      if (error instanceof ValidationError) {
+        results.push({
+          number,
+          head: prHead,
+          passed: false,
+          message: String(error.message || '验证未通过。').slice(0, 1500),
+        });
+        continue;
+      }
       results.push({
         number,
         head: prHead,
@@ -122,7 +151,7 @@ async function applyResults({ github, context }, results) {
   const errors = [];
   for (const result of results) {
     const { number, head, passed, message } = result;
-    if (result?.error && (!Number.isSafeInteger(number) || !/^[a-f0-9]{40}$/.test(String(head || '')))) {
+    if (result?.error) {
       errors.push({ number, message: String(message || '检查失败') });
       continue;
     }
