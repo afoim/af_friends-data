@@ -72,7 +72,14 @@ async function validateChange({ number, file, current, previous, siteBase }, io 
     if (!avatarResult.ok) throw Error('头像暂时无法访问，请检查头像地址。');
   }
   if (ownershipPlan.mode === 'manual_review') throw new ManualReviewError(ownershipPlan.reason);
-  if (kind === 'sponsor') return;
+  if (kind === 'sponsor') {
+    if (H.hasWebsiteUrl(current)) {
+      const sponsorSite = httpUrl(current.url);
+      await verifyPublic(sponsorSite.href);
+      throw new ManualReviewError('赞助记录包含外部网站地址（url），暂不自动核实与合并，已转为人工审核且不会自动合并。');
+    }
+    return;
+  }
   const site = httpUrl(current.url), backlink = httpUrl(current.backlink);
   if (site.hostname.toLowerCase() !== backlink.hostname.toLowerCase()) throw Error('双向链接页面必须在你的网站域名下。');
   const siteHost = site.hostname.toLowerCase();

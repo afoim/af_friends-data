@@ -517,3 +517,211 @@ test('P2-12: sponsor without url enters manual review instead of failing URL par
   await applyResults({ github, context }, [{ number: 206, head: sha, passed: true, needsReview: true, autoMerge: false, message: 'review' }]);
   assert.equal(merged, false);
 });
+
+test('R3 P2-25a: sponsor entries enforce http/https protocol validation and route unverified/unsafe URLs away from auto-merge', async () => {
+  const { validateEntry, evaluateChangeOwnership, isValidHttpUrl } = require('../.github/scripts/pr-helpers.js');
+  const path = require('node:path');
+  const { execFileSync } = require('node:child_process');
+
+  const unsafeUrls = [
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'ws://127.0.0.1:9222/',
+    'wss://evil.example/socket',
+    'file:///etc/passwd',
+    'ftp://example.com/file',
+    'https://user:pass@example.com/',
+    '//evil.example/path',
+    'https://example.com/\r\ninjected',
+    '   ',
+    'not-a-url',
+  ];
+
+  for (const bad of unsafeUrls) {
+    assert.equal(isValidHttpUrl(bad), false, `expected invalid url: ${bad}`);
+    const err = validateEntry({
+      kind: 'sponsor',
+      path: 'data/sponsors/bad.json',
+      data: { name: 'Bad', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10 ￥', url: bad },
+    });
+    assert.ok(err && /url/.test(err), `validateEntry must reject sponsor url ${bad}, got ${err}`);
+
+    await assert.rejects(
+      () => validateChange({
+        number: 301,
+        file: { filename: 'data/sponsors/bad.json', status: 'added' },
+        previous: null,
+        current: { name: 'Bad', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10 ￥', url: bad },
+        siteBase: 'https://2x.nz/',
+      }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+      (e) => !e.needsReview && /url/.test(e.message),
+      `validateChange must hard-reject unsafe sponsor url ${bad}`,
+    );
+  }
+
+  // Non-http(s) avatar is also rejected at validateEntry
+  assert.ok(validateEntry({
+    kind: 'sponsor',
+    path: 'data/sponsors/bad-avatar.json',
+    data: { name: 'Bad', avatar: 'javascript:alert(1)', date: '2026-01-01', amount: '10 ￥' },
+  }));
+
+  // Sponsor modify/delete with non-http(s) previous.url routes to manual_review instead of DNS crash
+  const plan = evaluateChangeOwnership({
+    kind: 'sponsor',
+    status: 'modified',
+    previous: { name: 'Old', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10 ￥', url: 'javascript:alert(1)' },
+  });
+  assert.equal(plan.mode, 'manual_review');
+
+  // Added sponsor with a valid public http/https url routes to needsReview: true, autoMerge: false
+  const sha = 'a'.repeat(40);
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: {
+            state: 'open',
+            draft: false,
+            changed_files: 1,
+            head: { sha, repo: { full_name: 'o/r' } },
+            base: { sha: 'b'.repeat(40) },
+          },
+        }),
+        listFiles: async () => ({ data: [{ filename: 'data/sponsors/new-url.json', status: 'added' }] }),
+        merge: async () => { throw Error('sponsor with unverified url must not auto-merge'); },
+      },
+      repos: {
+        getContent: async ({ path: p }) => {
+          const obj = p === 'config/site.json'
+            ? { url: 'https://2x.nz/' }
+            : { name: 'New', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '50 ￥', url: 'https://sponsor.example/' };
+          const text = JSON.stringify(obj);
+          return { data: { type: 'file', size: text.length, content: Buffer.from(text).toString('base64') } };
+        },
+      },
+    },
+  };
+  const results = await checkRequests(
+    {
+      github,
+      context: {
+        repo: { owner: 'o', repo: 'r' },
+        eventName: 'pull_request_target',
+        payload: { pull_request: { number: 302 }, repository: { default_branch: 'main' } },
+      },
+    },
+    { lookup: publicLookup, check: async () => ({ ok: true }) },
+  );
+  assert.equal(results.length, 1);
+  assert.equal(results[0].passed, false);
+  assert.equal(results[0].needsReview, true);
+  assert.equal(results[0].autoMerge, false);
+
+  // Sponsor with private/loopback url is hard-rejected by verifyPublic
+  await assert.rejects(
+    () => validateChange({
+      number: 303,
+      file: { filename: 'data/sponsors/ssrf.json', status: 'added' },
+      previous: null,
+      current: { name: 'SSRF', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10 ￥', url: 'http://127.0.0.1:8080/' },
+      siteBase: 'https://2x.nz/',
+    }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+    /Blocked/,
+  );
+
+  // build.js rejects unsafe sponsor url & keeps valid repository data passing
+  const buildSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'build.js'), 'utf8');
+  assert.match(buildSrc, /isValidHttpUrl\(d\.url\)/);
+  assert.match(buildSrc, /isValidAvatar\(d\.avatar\)/);
+  execFileSync('node', [path.join(__dirname, '..', 'scripts', 'build.js')], { cwd: path.join(__dirname, '..'), stdio: 'pipe' });
+});
+
+test('R3 P2-25a: check-url.js blocks expanded IPv6 tricks, ws:/wss: smuggling, and pins resolved IPs', async () => {
+  const { isBlockedIpv6, buildPinnedLookup, decideRouteAction, expandIpv6Groups } = require('../.github/scripts/check-url.js');
+
+  // Expanded IPv4-mapped, IPv4-compatible, RFC 2765, Teredo, NAT64, 6to4, discard, site-local
+  const blockedV6 = [
+    '::',
+    '::1',
+    '0:0:0:0:0:0:0:1',
+    '::ffff:127.0.0.1',
+    '0:0:0:0:0:ffff:127.0.0.1',
+    '0000:0000:0000:0000:0000:ffff:7f00:0001',
+    '0:0:0:0:0:ffff:a9fe:a9fe',
+    '::127.0.0.1',
+    '::ffff:0:127.0.0.1',
+    '64:ff9b::127.0.0.1',
+    '0064:ff9b:1::1',
+    '2002:7f00:0001::',
+    '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
+    '2001:0db8::1',
+    '0100::1',
+    'fec0::1',
+    'fd00::1',
+    'fe80::1',
+    'ff02::1',
+  ];
+  for (const ip of blockedV6) {
+    assert.equal(isBlockedIpv6(ip), true, `expected blocked IPv6: ${ip}`);
+  }
+  assert.equal(isBlockedIpv6('2606:2800:220:1:248:1893:25c8:1946'), false);
+  assert.equal(isBlockedIpv6('0:0:0:0:0:ffff:93.184.216.34'), false);
+  assert.equal(expandIpv6Groups('::ffff:127.0.0.1')[5], 0xffff);
+
+  // Protocol smuggling: ws:, wss:, file:, ftp:, gopher: MUST be aborted
+  for (const badReqUrl of [
+    'ws://93.184.216.34/ws',
+    'wss://example.com/ws',
+    'ws://127.0.0.1:9222/devtools/browser',
+    'file:///etc/passwd',
+    'ftp://example.com/a',
+    'gopher://127.0.0.1:6379/',
+    'not-a-url',
+  ]) {
+    const decision = await decideRouteAction(badReqUrl, publicLookup);
+    assert.equal(decision.action, 'abort', `expected abort for ${badReqUrl}`);
+  }
+
+  // Safe non-network subresource schemes continue
+  for (const safeUrl of ['data:image/png;base64,AAAA', 'blob:https://example.com/uuid', 'about:blank']) {
+    const decision = await decideRouteAction(safeUrl, publicLookup);
+    assert.equal(decision.action, 'continue', `expected continue for ${safeUrl}`);
+  }
+
+  // Public http(s) uses pinned fulfillment (never route.continue) and blocks DNS rebinding records
+  const pubDecision = await decideRouteAction('https://example.com/page', publicLookup);
+  assert.equal(pubDecision.action, 'fulfill-pinned');
+  assert.deepEqual(pubDecision.records, [{ address: '93.184.216.34', family: 4 }]);
+
+  // Mixed public + private DNS records MUST be aborted
+  const rebindDecision = await decideRouteAction('https://rebind.example/', async () => [
+    { address: '93.184.216.34', family: 4 },
+    { address: '169.254.169.254', family: 4 },
+  ]);
+  assert.equal(rebindDecision.action, 'abort');
+
+  // Pinned lookup returns exact validated record without invoking DNS again
+  const pinnedLookup = buildPinnedLookup(pubDecision.records);
+  await new Promise((resolve, reject) => {
+    pinnedLookup('rebind.example', {}, (err, addr, fam) => {
+      if (err) return reject(err);
+      assert.equal(addr, '93.184.216.34');
+      assert.equal(fam, 4);
+      resolve();
+    });
+  });
+  await new Promise((resolve, reject) => {
+    pinnedLookup('rebind.example', { all: true }, (err, recs) => {
+      if (err) return reject(err);
+      assert.deepEqual(recs, [{ address: '93.184.216.34', family: 4 }]);
+      resolve();
+    });
+  });
+
+  // Verify check-url.js wires routeWebSocket blocking and fetchPinned fulfillment
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', '.github', 'scripts', 'check-url.js'), 'utf8');
+  assert.match(src, /page\.routeWebSocket\(/);
+  assert.match(src, /fetchPinned\(/);
+});

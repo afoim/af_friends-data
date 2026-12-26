@@ -247,6 +247,18 @@ function hasWebsiteUrl(entry) {
   return isNonEmptyString(entry?.url);
 }
 
+function isValidHttpUrl(value) {
+  if (!isNonEmptyString(value)) return false;
+  const trimmed = value.trim();
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function evaluateChangeOwnership({ kind, status, previous }) {
   if (status === 'added') return { mode: 'none' };
   if (kind === 'sponsor' && !hasWebsiteUrl(previous)) {
@@ -255,19 +267,41 @@ function evaluateChangeOwnership({ kind, status, previous }) {
       reason: '原赞助记录未填写网站地址（url），无法通过 DNS 自动校验归属，已转为人工审核且不会自动合并。维护者核实身份后可手动处理或合并。',
     };
   }
+  if (kind === 'sponsor' && !isValidHttpUrl(previous.url)) {
+    return {
+      mode: 'manual_review',
+      reason: '原赞助记录的网站地址（url）不是有效的 http/https 地址，无法通过 DNS 自动校验归属，已转为人工审核且不会自动合并。',
+    };
+  }
   return { mode: 'dns', url: previous?.url };
 }
 
 function validateEntry({ kind, data, path, allowLegacyAvatar = false }) {
   const entryErrors = [];
   if (!isNonEmptyString(data.name)) entryErrors.push('name 必填');
-  if (!(allowLegacyAvatar && data.avatar === null) && !isNonEmptyString(data.avatar)) entryErrors.push('avatar 必填');
+  if (!(allowLegacyAvatar && data.avatar === null)) {
+    if (!isNonEmptyString(data.avatar)) {
+      entryErrors.push('avatar 必填');
+    } else if (!allowLegacyAvatar && !isValidHttpUrl(data.avatar)) {
+      entryErrors.push('avatar 必须是有效的 http/https 地址');
+    }
+  }
   if (kind === 'friend') {
-    if (!isNonEmptyString(data.url)) entryErrors.push('url 必填');
+    if (!isNonEmptyString(data.url)) {
+      entryErrors.push('url 必填');
+    } else if (!isValidHttpUrl(data.url)) {
+      entryErrors.push('url 必须是有效的 http/https 地址');
+    }
+    if (data.backlink !== undefined && data.backlink !== null && !isValidHttpUrl(data.backlink)) {
+      entryErrors.push('backlink 必须是有效的 http/https 地址');
+    }
   }
   if (kind === 'sponsor') {
     if (!isNonEmptyString(data.date)) entryErrors.push('date 必填');
     if (!isNonEmptyString(data.amount)) entryErrors.push('amount 必填');
+    if (data.url !== undefined && data.url !== null && !isValidHttpUrl(data.url)) {
+      entryErrors.push('url 必须是有效的 http/https 地址');
+    }
   }
   if (entryErrors.length) return `${path}: ${entryErrors.join('、')}`;
   return null;
@@ -331,6 +365,7 @@ module.exports = {
   // Pure utilities
   isNonEmptyString,
   hasWebsiteUrl,
+  isValidHttpUrl,
   evaluateChangeOwnership,
   parseJsonSafe,
   normalizeUrl,

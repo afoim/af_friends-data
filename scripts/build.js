@@ -24,6 +24,28 @@ const DOMAIN = 'https://raw-fas.acofork.com';
 function isNonEmptyString(v) { return typeof v === 'string' && v.trim().length > 0; }
 function isNullOrString(v)   { return v === null || typeof v === 'string'; }
 
+function isValidHttpUrl(v) {
+  if (!isNonEmptyString(v)) return false;
+  const trimmed = v.trim();
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isValidAvatar(v) {
+  if (v === null) return true;
+  if (typeof v !== 'string') return false;
+  if (v.startsWith('//')) return false;
+  if (v.startsWith('/')) {
+    return /^\/(?!\/)[^\s\\?#]*$/.test(v) && !v.split('/').includes('..');
+  }
+  return isValidHttpUrl(v);
+}
+
 /** Normalize dates like "2026-1-12" → "2026-01-12" for correct sort order. */
 function normalizeDate(dateStr) {
   if (typeof dateStr !== 'string') return dateStr;
@@ -75,8 +97,8 @@ function loadAndValidate(dir, label, rules) {
 console.log('\n📦 Friends...');
 const friends = loadAndValidate(DATA_FRIENDS, 'friends', [
   d => !isNonEmptyString(d.name) ? ['name required'] : [],
-  d => !isNullOrString(d.avatar) ? ['avatar must be string or null'] : [],
-  d => !isNonEmptyString(d.url) ? ['url required'] : [],
+  d => !isNullOrString(d.avatar) || !isValidAvatar(d.avatar) ? ['avatar must be null, safe relative path, or valid http/https URL'] : [],
+  d => !isNonEmptyString(d.url) || !isValidHttpUrl(d.url) ? ['url must be a valid http/https URL'] : [],
 ]);
 // VIP first, then alphabetical by name
 friends.sort((a, b) => {
@@ -88,9 +110,10 @@ friends.sort((a, b) => {
 console.log('\n📦 Sponsors...');
 const sponsors = loadAndValidate(DATA_SPONSORS, 'sponsors', [
   d => !isNonEmptyString(d.name) ? ['name required'] : [],
-  d => !isNullOrString(d.avatar) ? ['avatar must be string or null'] : [],
+  d => !isNullOrString(d.avatar) || !isValidAvatar(d.avatar) ? ['avatar must be null, safe relative path, or valid http/https URL'] : [],
   d => !isNonEmptyString(d.date) ? ['date required'] : [],
   d => !isNonEmptyString(d.amount) ? ['amount required'] : [],
+  d => (d.url !== undefined && d.url !== null && !isValidHttpUrl(d.url)) ? ['url must be a valid http/https URL'] : [],
 ]);
 // Apply date normalization before sorting
 sponsors.forEach(d => { d.date = normalizeDate(d.date); });
