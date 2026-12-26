@@ -309,3 +309,140 @@ test('listFiles HTTP 500 after SHA retrieval is recorded in apply errors instead
   assert.equal(valOut.errors.length, 0);
   assert.equal(commented.length, 1);
 });
+
+test('P2-12: sponsor without url enters manual review instead of failing URL parse, never auto-merges', async () => {
+  const path = require('node:path');
+  const sponsorDir = path.join(__dirname, '..', 'data', 'sponsors');
+  const files = fs.readdirSync(sponsorDir).filter((f) => f.endsWith('.json'));
+  assert.ok(files.length > 0);
+  const noUrlSponsors = files
+    .map((f) => ({ filename: `data/sponsors/${f}`, data: JSON.parse(fs.readFileSync(path.join(sponsorDir, f), 'utf8')) }))
+    .filter((entry) => !entry.data.url);
+  assert.equal(noUrlSponsors.length, files.length, 'expected current sponsor fixtures without url');
+
+  for (const entry of noUrlSponsors) {
+    // Delete PR -> ManualReviewError (never throws Invalid URL)
+    await assert.rejects(
+      () => validateChange({
+        number: 201,
+        file: { filename: entry.filename, status: 'removed' },
+        previous: entry.data,
+        current: null,
+        siteBase: 'https://2x.nz/',
+      }, {}),
+      (err) => err.needsReview === true && /人工审核/.test(err.message),
+    );
+    // Modify PR -> ManualReviewError after validating schema & avatar
+    const updated = { ...entry.data, avatar: 'https://cdn.example/avatar.png' };
+    await assert.rejects(
+      () => validateChange({
+        number: 202,
+        file: { filename: entry.filename, status: 'modified' },
+        previous: entry.data,
+        current: updated,
+        siteBase: 'https://2x.nz/',
+      }, {
+        lookup: publicLookup,
+        check: async () => ({ ok: true }),
+      }),
+      (err) => err.needsReview === true && /人工审核/.test(err.message),
+    );
+  }
+
+  // VIP escalation on sponsor without url is still hard-rejected (not manual review)
+  await assert.rejects(
+    () => validateChange({
+      number: 203,
+      file: { filename: 'data/sponsors/test.json', status: 'modified' },
+      previous: { name: 'A', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10' },
+      current: { name: 'A', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10', vip: true },
+      siteBase: 'https://2x.nz/',
+    }, { lookup: publicLookup, check: async () => ({ ok: true }) }),
+    (err) => !err.needsReview && /VIP/.test(err.message),
+  );
+
+  // Sponsor WITH url still enforces strict DNS TXT ownership
+  let dnsHost = null;
+  await assert.rejects(
+    () => validateChange({
+      number: 204,
+      file: { filename: 'data/sponsors/with-url.json', status: 'removed' },
+      previous: { name: 'B', url: 'https://sponsor.example/', avatar: 'https://cdn.example/b.png', date: '2026-01-01', amount: '10' },
+      current: null,
+      siteBase: 'https://2x.nz/',
+    }, {
+      ownership: async (h) => { dnsHost = h; return false; },
+    }),
+    (err) => !err.needsReview && /TXT/.test(err.message),
+  );
+  assert.equal(dnsHost, 'sponsor.example');
+
+  // Friend without previous url still fails strictly (no manual review bypass)
+  await assert.rejects(
+    () => validateChange({
+      number: 205,
+      file: { filename: 'data/friends/no-url.json', status: 'removed' },
+      previous: { name: 'F' },
+      current: null,
+      siteBase: 'https://2x.nz/',
+    }, {}),
+    (err) => !err.needsReview,
+  );
+
+  // Full checkRequests + applyResults flow marks needsReview: true, autoMerge: false, never merges, no apply error
+  const sha = 'e'.repeat(40);
+  let merged = false;
+  const comments = [];
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: {
+            state: 'open',
+            draft: false,
+            changed_files: 1,
+            head: { sha, repo: { full_name: 'o/r' } },
+            base: { sha: 'f'.repeat(40) },
+          },
+        }),
+        listFiles: async () => ({ data: [{ filename: 'data/sponsors/no-url.json', status: 'removed' }] }),
+        merge: async () => { merged = true; },
+      },
+      repos: {
+        getContent: async ({ path: p }) => {
+          const obj = p === 'config/site.json'
+            ? { url: 'https://2x.nz/' }
+            : { name: 'Sponsor', avatar: 'https://cdn.example/a.png', date: '2026-01-01', amount: '10' };
+          const text = JSON.stringify(obj);
+          return { data: { type: 'file', size: text.length, content: Buffer.from(text).toString('base64') } };
+        },
+      },
+      issues: {
+        listComments: async () => ({ data: [] }),
+        createComment: async (args) => comments.push(args),
+        updateComment: async (args) => comments.push(args),
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'o', repo: 'r' },
+    eventName: 'pull_request_target',
+    payload: { pull_request: { number: 206 }, repository: { default_branch: 'main' } },
+  };
+  const results = await checkRequests({ github, context }, {});
+  assert.equal(results.length, 1);
+  assert.equal(results[0].passed, false);
+  assert.equal(results[0].needsReview, true);
+  assert.equal(results[0].autoMerge, false);
+  assert.equal(results[0].error, undefined);
+  assert.match(results[0].message, /人工审核/);
+
+  const applied = await applyResults({ github, context }, results);
+  assert.equal(applied.errors.length, 0);
+  assert.equal(merged, false);
+  assert.equal(comments.length, 1);
+
+  // Defense-in-depth: applyResults refuses merge if needsReview: true even when passed: true
+  await applyResults({ github, context }, [{ number: 206, head: sha, passed: true, needsReview: true, autoMerge: false, message: 'review' }]);
+  assert.equal(merged, false);
+});

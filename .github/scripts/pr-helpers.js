@@ -243,6 +243,21 @@ function formatReachabilityDebug(d) {
   return lines.join('\n');
 }
 
+function hasWebsiteUrl(entry) {
+  return isNonEmptyString(entry?.url);
+}
+
+function evaluateChangeOwnership({ kind, status, previous }) {
+  if (status === 'added') return { mode: 'none' };
+  if (kind === 'sponsor' && !hasWebsiteUrl(previous)) {
+    return {
+      mode: 'manual_review',
+      reason: '原赞助记录未填写网站地址（url），无法通过 DNS 自动校验归属，已转为人工审核且不会自动合并。维护者核实身份后可手动处理或合并。',
+    };
+  }
+  return { mode: 'dns', url: previous?.url };
+}
+
 function validateEntry({ kind, data, path }) {
   const entryErrors = [];
   if (!isNonEmptyString(data.name)) entryErrors.push('name 必填');
@@ -315,6 +330,8 @@ module.exports = {
 
   // Pure utilities
   isNonEmptyString,
+  hasWebsiteUrl,
+  evaluateChangeOwnership,
   parseJsonSafe,
   normalizeUrl,
   extractTitle,
